@@ -74,6 +74,24 @@ def flashinfer_sampler_supported() -> bool:
     return False
 
 
+# =============================================================================
+# STUDY NOTES -- this is the LAST stage of the pipeline.
+#
+# Everything before this (bad_words, logit_bias, min_tokens, penalties,
+# temperature, min_p) only ever edited numbers inside the same
+# (num_reqs, vocab_size) grid. Nothing was ever removed and nothing was ever
+# chosen. This file does the final two things:
+#
+#   1. FILTER  -- blank out more tokens with top-k and/or top-p
+#   2. DRAW    -- collapse each row down to a single chosen token id
+#
+# Where it is called from: sampler.py `self.topk_topp_sampler(...)`, the line
+# immediately after the argmax-invariant logits processor loop (i.e. min_p).
+#
+# Reading order: forward_native -> apply_top_k_top_p_pytorch -> random_sample.
+# Everything else in the file is a platform-specific fast path that falls back
+# to those three.
+# =============================================================================
 class TopKTopPSampler(nn.Module):
     """
     Module that performs optional top-k and top-p filtering followed by
@@ -90,6 +108,10 @@ class TopKTopPSampler(nn.Module):
         super().__init__()
         self.logprobs_mode = logprobs_mode
         self.use_fp64_gumbel = use_fp64_gumbel
+        # This whole constructor is dispatch: it decides ONCE at startup which
+        # implementation `self.forward` points at, so the hot path never pays
+        # for platform checks. Every branch ultimately falls back to
+        # forward_native, which is the reference implementation to study.
         if current_platform.is_cuda():
             # FlashInfer doesn't expose post-top-k/top-p logits/logprobs,
             # so it can't be used when the configured mode requires them.
@@ -140,13 +162,23 @@ class TopKTopPSampler(nn.Module):
 
         The logits tensor may be updated in-place.
         """
+        # STEP 1 (FILTER): blank out losing tokens with -inf, in place.
+        # Shape is unchanged: still (num_reqs, vocab_size).
         logits = apply_top_k_top_p(logits, k, p)
+        # Optionally snapshot the POST-filter scores, because the user can ask
+        # to see the numbers the sampler actually drew from rather than the
+        # raw model output. Purely for reporting; not part of the draw.
         logits_to_return = None
         if self.logprobs_mode == "processed_logits":
             logits_to_return = logits
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
+        # Turn scores into probabilities that sum to 1 per row. The -inf slots
+        # written above become exactly 0 here, which is how "blanked out"
+        # finally becomes "unpickable". float32 for numerical stability.
         probs = logits.softmax(dim=-1, dtype=torch.float32)
+        # STEP 2 (DRAW): collapse (num_reqs, vocab_size) -> (num_reqs,).
+        # This is the first and only point where the grid stops being a grid.
         return (
             random_sample(probs, generators, self.use_fp64_gumbel),
             logits_to_return,
@@ -349,6 +381,11 @@ def compiled_random_sample(logits: torch.Tensor) -> torch.Tensor:
 def apply_top_k_top_p(
     logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
 ) -> torch.Tensor:
+    # Fast path: nobody in the batch asked for either filter, so hand the grid
+    # straight back. Same "skip the whole feature" idea as MinP.min_p_count.
+    # NOTE: k and p are None only when NO request in the batch uses them.
+    # A batch mixing users and non-users passes tensors where the non-users
+    # hold neutral values (k = vocab_size, p = 1.0), which filter nothing.
     if p is None and k is None:
         return logits
 
@@ -357,6 +394,8 @@ def apply_top_k_top_p(
             return apply_top_k_top_p_triton(logits, k, p)
         return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
 
+    # Triton kernel wins on bigger batches; the sort-based PyTorch version has
+    # lower fixed overhead and wins below ~8 rows.
     if HAS_TRITON and logits.shape[0] >= 8:
         return apply_top_k_top_p_triton(logits, k, p)
 
@@ -377,34 +416,71 @@ def apply_top_k_top_p_pytorch(
 
     The logits tensor may be updated in-place.
     """
+    # --- what the two filters mean ---
+    #   top-k = "keep only the k highest-scoring tokens"
+    #   top-p = "keep the smallest set of tokens whose probabilities add up
+    #            to at least p" (a.k.a. nucleus sampling)
+    # Both are implemented by writing -inf over the losers, exactly like MinP.
+    #
+    # Why sort the whole vocabulary? Because both rules are about RANK, not
+    # about an absolute value. Once a row is ordered, "the k highest" is just a
+    # position, and "probabilities adding up to p" is just a running total.
+    # One sort serves both filters.
     if p is None:
         if k is None:
             return logits
 
         if allow_cpu_sync:
             # Avoid sorting vocab for top-k only case.
+            # top-k alone can be done without a full sort (see below), which is
+            # much cheaper, but it costs a GPU->CPU stall -- only worth it when
+            # the caller says such a stall is acceptable.
             return apply_top_k_only(logits, k)
 
+    # ASCENDING sort, so the BEST tokens end up on the RIGHT of each row.
+    # logits_sort = the scores in order; logits_idx = where each one came from,
+    # which is what lets us undo the ordering at the very end.
     logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
 
     if k is not None:
         # Apply top-k.
+        # NOTE: `top_k_mask` gets reused for three different things here.
+        # (a) a column POSITION: in ascending order the k-th best token sits at
+        #     index (vocab_size - k). With vocab 5 and k 2: index 3, i.e. the
+        #     second-from-right, which is the weakest member of the top 2.
         top_k_mask = logits_sort.size(1) - k.to(torch.long)  # shape: B
         # Get all the top_k values.
+        # (b) a per-row THRESHOLD VALUE: the score sitting at that position.
+        #     gather picks a different column per row, since k is per-request.
         top_k_mask = logits_sort.gather(1, top_k_mask.unsqueeze(dim=1))
+        # (c) a boolean MASK: anything scoring below the threshold is out.
         top_k_mask = logits_sort < top_k_mask
         logits_sort.masked_fill_(top_k_mask, -float("inf"))
 
     if p is not None:
         # Apply top-p.
+        # Runs on the ALREADY top-k-filtered scores, so the two filters
+        # compose: tokens killed above are -inf here, hence probability 0.
         probs_sort = logits_sort.softmax(dim=-1)
+        # Running total from the LEFT, i.e. accumulating the WORST tokens
+        # first, because the row is in ascending order.
+        # `out=probs_sort` reuses the buffer, so probs_sum IS probs_sort.
         probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
+        # Keeping the best p worth of probability is the same as discarding the
+        # worst (1 - p) worth. Since the running total counts from the worst
+        # end, everything still inside that (1 - p) budget gets cut.
         top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
         # at least one
+        # Last column is the single best token. Force-keep it, otherwise an
+        # extreme p (or float rounding) could blank out an entire row and
+        # leave nothing to sample from.
         top_p_mask[:, -1] = False
         logits_sort.masked_fill_(top_p_mask, -float("inf"))
 
     # Re-sort the probabilities.
+    # Undo the sort: scatter each surviving score back to the column its token
+    # actually occupies, using the bookkeeping from logits_idx. Callers index
+    # this grid by token id, so sorted order would be meaningless to them.
     return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
 
 
@@ -418,16 +494,33 @@ def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 
     The logits tensor may be updated in-place.
     """
+    # Faster alternative to the sort-based path above: to find "the k-th best
+    # score" you only need the top few values, not the whole vocabulary in
+    # order. Only usable when top-p is absent, since top-p needs full ordering.
+    #
+    # k == vocab_size is the neutral value meaning "this request wants no
+    # filtering at all". Remember which rows those are.
     no_top_k_mask = k == logits.shape[1]
     # Set non-top-k rows to 1 so that we can gather.
+    # Those rows are given a dummy k of 1 purely so the arithmetic below stays
+    # in bounds; their threshold gets overwritten with -inf a few lines later.
     k = k.masked_fill(no_top_k_mask, 1)
+    # The largest k in the batch, so one topk call covers every row.
+    # This is the GPU->CPU sync the docstring warns about: `max_top_k` has to
+    # become a real Python number before topk can be called with it, which
+    # forces the CPU to wait for the GPU.
     max_top_k = k.max()
     # topk.values tensor has shape [batch_size, max_top_k].
     # Convert top k to 0-based index in range [0, max_top_k).
     k_index = k.sub_(1).unsqueeze(1)
+    # topk returns the best max_top_k scores per row in DESCENDING order, then
+    # gather picks position k-1 in each row: that row's own k-th best score.
     top_k_mask = logits.topk(max_top_k, dim=1).values.gather(1, k_index.long())
     # Handle non-topk rows.
+    # A threshold of -inf means nothing in that row can fall below it, so the
+    # opted-out rows pass through untouched.
     top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
+    # Compare against the ORIGINAL grid, so no un-sorting step is needed.
     return logits.masked_fill_(logits < top_k_mask, -float("inf"))
 
 
@@ -439,11 +532,25 @@ def empty_exponential_noise_like(
 
 
 def sample_with_exponential_noise(probs: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    # THE TRICK. Give every token a random "race time" drawn from an
+    # exponential distribution, divide its probability by that time, and take
+    # the winner. Provably identical to drawing from the probabilities
+    # directly, but it is just a divide plus an argmax -- no cumulative sums,
+    # no searching, and crucially no GPU->CPU stall.
+    #
+    # Intuition: a high-probability token needs an unusually unlucky draw to
+    # lose, a low-probability token needs an unusually lucky one to win.
     if q.dtype == probs.dtype:
+        # Same dtype: divide in place, no extra allocation.
         scores = probs.div_(q)
     else:
+        # q is float64 while probs is not. Dividing would silently downcast to
+        # probs' dtype, throwing away the extra precision, so instead compute
+        # 1/q first (stays float64) and multiply -- the result stays float64.
         scores = q.reciprocal_()
         scores.mul_(probs)
+    # (num_reqs, vocab_size) -> (num_reqs,). This single line is where the grid
+    # finally becomes one chosen token id per request.
     return scores.argmax(dim=-1).view(-1)
 
 
@@ -457,16 +564,23 @@ def random_sample(
     We use this function instead of torch.multinomial because torch.multinomial
     causes CPU-GPU synchronization.
     """
+    # `generators` holds one RNG per request that asked for a fixed seed
+    # (reproducible output). Requests absent from this dict just use the
+    # global RNG.
     q = empty_exponential_noise_like(probs, use_fp64_gumbel)
     # NOTE(woosuk): To batch-process the requests without their own seeds,
     # which is the common case, we first assume that every request does
     # not have its own seed. Then, we overwrite the values for the requests
     # that have their own seeds.
+    # The guard skips the bulk fill in the rare case where EVERY row has its
+    # own seed, since all of it would be overwritten below anyway.
     if len(generators) != probs.shape[0]:
         q.exponential_()
     if generators:
         # TODO(woosuk): This can be slow because we handle each request
         # one by one. Optimize this.
+        # Per-row refill: a seeded request must get noise from ITS OWN RNG, or
+        # its output would depend on which other requests shared the batch.
         for i, generator in generators.items():
             q[i].exponential_(generator=generator)
     return sample_with_exponential_noise(probs, q)
